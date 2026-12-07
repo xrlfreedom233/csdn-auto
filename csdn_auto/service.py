@@ -15,11 +15,11 @@ class PublishingService:
         self.ai = AIClient(settings)
         self.csdn = CSDNClient(settings)
 
-    def generate(self) -> GeneratedArticle:
-        return self.ai.generate()
+    def generate(self, record: bool = True) -> GeneratedArticle:
+        return self.ai.generate(record=record)
 
     def run_once(self, dry_run: bool = False) -> tuple[GeneratedArticle, PublishResult | None]:
-        article = self.generate()
+        article = self.generate(record=not dry_run)
         if dry_run:
             return article, None
         return article, self.csdn.publish(article)

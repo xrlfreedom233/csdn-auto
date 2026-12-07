@@ -4,10 +4,14 @@ import argparse
 import json
 import logging
 import sys
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
+from .ai import _build_sources
 from .config import Settings
+from .feeds import FeedFetcher, FeedHistory, rank_candidates
 from .importer import KnowledgeImporter
-from .scheduler import run_scheduler
+from .scheduler import _mark_success, run_scheduler
 from .service import PublishingService, save_preview, write_result
 
 
@@ -21,7 +25,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="只生成并保存 Markdown，不调用 CSDN",
     )
-    subparsers.add_parser("schedule", help="启动间隔定时任务")
+    subparsers.add_parser("schedule", help="启动每日定时任务")
+    feeds = subparsers.add_parser("feeds", help="预览当前可用的选题素材")
+    feeds.add_argument("--limit", type=int, default=15, help="展示条数")
     knowledge_import = subparsers.add_parser(
         "import-knowledge", help="清洗网页或本地文档并导入 RAG 知识库"
     )
@@ -77,7 +83,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0
-        settings = Settings.from_env()
+        settings = Settings.from_env(require_ai=args.command != "feeds")
+        if args.command == "feeds":
+            return _list_feeds(settings, args.limit)
         if args.command == "schedule":
             run_scheduler(settings)
             return 0
@@ -101,6 +109,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             write_result(result)
+            _mark_success(datetime.now(ZoneInfo(settings.schedule_timezone)))
             print(
                 json.dumps(
                     {
@@ -120,6 +129,43 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         logging.error("%s", exc)
         return 1
+
+
+def _list_feeds(settings: Settings, limit: int) -> int:
+    fetcher = FeedFetcher(
+        sources=_build_sources(settings.feed_sources),
+        timeout=settings.feed_timeout,
+    )
+    history = FeedHistory(settings.feed_history_path)
+    items = fetcher.fetch()
+    ranked = rank_candidates(
+        items,
+        history.used_ids(),
+        lookback_days=settings.feed_lookback_days,
+    )
+    print(
+        json.dumps(
+            {
+                "fetched": len(items),
+                "available": len(ranked),
+                "lookback_days": settings.feed_lookback_days,
+                "next_topic": ranked[0].title if ranked else "",
+                "candidates": [
+                    {
+                        "source": item.source,
+                        "kind": item.kind,
+                        "published": item.display_time,
+                        "title": item.title,
+                        "url": item.url,
+                    }
+                    for item in ranked[:limit]
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
 
 
 if __name__ == "__main__":

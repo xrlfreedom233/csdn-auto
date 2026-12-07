@@ -57,12 +57,7 @@ class Settings:
     csdn_article_id: str
     csdn_tags: str
     csdn_category: str
-    prompt_history_path: str
-    prompt_scene_count: int
-    prompt_tech_min: int
-    prompt_tech_max: int
-    prompt_recent_window: int
-    schedule_interval_hours: float
+    schedule_daily_time: str
     schedule_timezone: str
     rag_enabled: bool = True
     rag_knowledge_dir: str = "knowledge"
@@ -83,6 +78,13 @@ class Settings:
     embedding_query_instruction: str = ""
     embedding_document_instruction: str = ""
     ai_disable_thinking: bool = False
+    feed_sources: str = ""
+    feed_timeout: int = 20
+    feed_lookback_days: int = 10
+    feed_history_path: str = ".state/feed_history.json"
+    article_min_chars: int = 2000
+    article_max_chars: int = 6500
+    article_context_chars: int = 6000
 
     @classmethod
     def from_env(cls, require_ai: bool = True) -> "Settings":
@@ -117,16 +119,7 @@ class Settings:
             csdn_article_id=os.getenv("CSDN_ARTICLE_ID", "").strip(),
             csdn_tags=os.getenv("CSDN_TAGS", "MCP").strip(),
             csdn_category=os.getenv("CSDN_CATEGORY", "").strip(),
-            prompt_history_path=os.getenv(
-                "PROMPT_HISTORY_PATH", ".state/prompt_history.json"
-            ).strip(),
-            prompt_scene_count=int(os.getenv("PROMPT_SCENE_COUNT", "1")),
-            prompt_tech_min=int(os.getenv("PROMPT_TECH_MIN", "2")),
-            prompt_tech_max=int(os.getenv("PROMPT_TECH_MAX", "3")),
-            prompt_recent_window=int(os.getenv("PROMPT_RECENT_WINDOW", "30")),
-            schedule_interval_hours=float(
-                os.getenv("SCHEDULE_INTERVAL_HOURS", "12")
-            ),
+            schedule_daily_time=os.getenv("SCHEDULE_DAILY_TIME", "08:00").strip(),
             schedule_timezone=os.getenv("SCHEDULE_TIMEZONE", "Asia/Shanghai").strip(),
             rag_enabled=_boolean("RAG_ENABLED", True),
             rag_knowledge_dir=os.getenv("RAG_KNOWLEDGE_DIR", "knowledge").strip(),
@@ -159,4 +152,13 @@ class Settings:
                 "EMBEDDING_DOCUMENT_INSTRUCTION", ""
             ).strip(),
             ai_disable_thinking=_boolean("AI_DISABLE_THINKING", False),
+            feed_sources=os.getenv("FEED_SOURCES", "").strip(),
+            feed_timeout=int(os.getenv("FEED_TIMEOUT", "20")),
+            feed_lookback_days=int(os.getenv("FEED_LOOKBACK_DAYS", "10")),
+            feed_history_path=os.getenv(
+                "FEED_HISTORY_PATH", ".state/feed_history.json"
+            ).strip(),
+            article_min_chars=int(os.getenv("ARTICLE_MIN_CHARS", "2000")),
+            article_max_chars=int(os.getenv("ARTICLE_MAX_CHARS", "6500")),
+            article_context_chars=int(os.getenv("ARTICLE_CONTEXT_CHARS", "6000")),
         )

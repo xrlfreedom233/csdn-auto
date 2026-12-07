@@ -18,14 +18,27 @@ from csdn_auto.ai import (
 )
 from csdn_auto.config import Settings
 from csdn_auto.csdn import CSDNClient
-from csdn_auto.prompts import BASE_SYSTEM_PROMPT, PromptComposer
+from csdn_auto.feeds import (
+    FeedItem,
+    FeedSource,
+    dedupe_by_url,
+    parse_feed,
+    rank_candidates,
+)
+from csdn_auto.prompts import BASE_SYSTEM_PROMPT, article_prompt
 from csdn_auto.rag import (
     LocalKnowledgeBase,
     OpenAIEmbeddingProvider,
     PersistentVectorKnowledgeBase,
     format_context,
 )
-from csdn_auto.scheduler import _is_due, _last_success, _mark_success
+from csdn_auto.scheduler import (
+    _is_due,
+    _last_success,
+    _mark_success,
+    next_slot,
+    parse_daily_time,
+)
 from csdn_auto.importer import KnowledgeImporter, clean_docx, clean_html, clean_pdf
 
 
@@ -44,14 +57,10 @@ def settings() -> Settings:
         csdn_article_id="",
         csdn_tags="python",
         csdn_category="",
-        prompt_history_path="/tmp/csdn_auto-test-prompt-history.json",
-        prompt_scene_count=1,
-        prompt_tech_min=2,
-        prompt_tech_max=3,
-        prompt_recent_window=30,
-        schedule_interval_hours=12,
+        schedule_daily_time="08:00",
         schedule_timezone="Asia/Shanghai",
         rag_enabled=False,
+        feed_history_path="/tmp/csdn_auto-test-feed-history.json",
     )
 
 
@@ -69,46 +78,86 @@ class ParseArticleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_article("没有一级标题")
 
-    def test_quality_gate_accepts_interview_article(self) -> None:
-        article = """# MCP 面试高频考点：Tool 安全设计
+SAMPLE_URL = "https://huggingface.co/blog/qwen3-vl"
 
-这是面试中经常被追问的一道题。
+FILLER = (
+    "这一步的作用是把模型权重和分词器分离加载，方便后续替换量化版本。"
+    "如果你的机器内存不足，可以先加载分词器确认输入格式，再决定是否继续。"
+    "官方示例默认使用 GPU，但在没有独显的笔记本上也能通过 CPU 推理跑通最小例子。"
+)
 
-**面试官**：如何设计？
 
-**候选人**：先做服务端授权。
+def good_article(extra: str = "") -> str:
+    body = "\n\n".join([FILLER] * 18)
+    return f"""# Qwen3-VL 上手：学生党零成本跑通第一个例子
 
-## 面试官点评
+这是一段介绍。
 
-- 考察点：安全边界
-- 合格回答：能说明授权
-- 加分项：能说明审计
+{body}{extra}
+
+## 环境准备
+
+```bash
+pip install transformers torch
+```
+
+## 上手步骤
+
+1. 下载权重
+2. 加载分词器
+
+```python
+from transformers import AutoTokenizer
+tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-VL")
+```
+
+## 踩坑清单
+
+1. 显存不足：改用 int4 量化
+2. 分词器版本不匹配：升级 transformers
+3. 下载中断：改用镜像
+
+## 对学生怎么用
+
+课程设计里可以做图文问答，简历上写清用了哪个模型和量化方案。
+
+## 参考来源
+
+- Qwen3-VL 官方博客：{SAMPLE_URL}
 """
-        self.assertEqual(article_quality_issues(article), [])
+
+
+class ArticleQualityTests(unittest.TestCase):
+    def test_quality_gate_accepts_hands_on_article(self) -> None:
+        self.assertEqual(article_quality_issues(good_article(), item_url=SAMPLE_URL), [])
 
     def test_quality_gate_rejects_hallucination_and_internal_paths(self) -> None:
-        article = """# MCP 技术文
+        article = """# 一文看懂最新模型
 
-使用 Java MCP SDK 0.6.1 可减少 90% 的工作，资料位于 imported/Tools-abcd1234.md。
+使用后速度提升 300%，资料位于 imported/tools-abcd1234.md。我运行了官方脚本，输出如下。
 """
-        issues = article_quality_issues(article)
+        issues = article_quality_issues(article, item_url=SAMPLE_URL)
         self.assertTrue(any("标题" in issue for issue in issues))
-        self.assertTrue(any("百分比" in issue for issue in issues))
-        self.assertTrue(any("SDK 版本" in issue for issue in issues))
+        self.assertTrue(any("代码块" in issue for issue in issues))
+        self.assertTrue(any("百分比" in issue or "倍数" in issue for issue in issues))
         self.assertTrue(any("内部路径" in issue for issue in issues))
+        self.assertTrue(any("运行结果" in issue for issue in issues))
+        self.assertTrue(any("参考来源" in issue for issue in issues))
 
-    def test_quality_gate_requires_citations_when_rag_is_used(self) -> None:
-        article = """# 大厂 MCP 面试常考：Tool 安全设计
+    def test_quality_gate_requires_source_link(self) -> None:
+        issues = article_quality_issues(good_article(), item_url="https://example.test/x")
+        self.assertTrue(any("原始链接" in issue for issue in issues))
 
-这是面试高频考点。
+    def test_quality_gate_rejects_thin_article(self) -> None:
+        thin = good_article().replace(FILLER, "")
+        issues = article_quality_issues(thin, item_url=SAMPLE_URL)
+        self.assertTrue(any("太薄" in issue for issue in issues))
 
-面试官：如何设计？候选人：需要授权。
-
-考察点：安全。合格回答：授权。加分项：审计。
-"""
-        issues = article_quality_issues(article, require_citations=True)
-        self.assertTrue(any("事实引用" in issue for issue in issues))
-        self.assertTrue(any("参考资料" in issue for issue in issues))
+    def test_quality_gate_requires_citations_when_extra_context_is_used(self) -> None:
+        issues = article_quality_issues(
+            good_article(), item_url=SAMPLE_URL, require_citations=True
+        )
+        self.assertTrue(any("引用" in issue for issue in issues))
 
 
 class AIClientTests(unittest.TestCase):
@@ -117,33 +166,88 @@ class AIClientTests(unittest.TestCase):
         session.post.side_effect = requests.exceptions.ProxyError("proxy unavailable")
         client = AIClient(settings(), session=session)
         with self.assertRaisesRegex(RuntimeError, "无法连接系统代理"):
-            client.generate()
+            client._request_article("生成文章", temperature=0.7)
 
 
-class PromptComposerTests(unittest.TestCase):
-    def test_combines_enumerated_items_and_records_json_history(self) -> None:
-        with TemporaryDirectory() as directory:
-            composer = PromptComposer(Path(directory) / "prompt_history.json")
-            selection = composer.choose(1, 2, 3, 30)
-            self.assertEqual(len(selection.scenes), 1)
-            self.assertGreaterEqual(len(selection.technologies), 2)
-            self.assertIn("业务场景", selection.user_prompt())
-            composer.record(selection)
-            self.assertIn(selection.combination_key, composer._recent_keys(30))
-            self.assertTrue((Path(directory) / "prompt_history.json").exists())
+RSS_FEED = """<?xml version="1.0"?>
+<rss version="2.0"><channel><title>Blog</title>
+<item><title>Introducing Qwen3-VL</title>
+<link>https://example.test/qwen3-vl</link>
+<description>&lt;p&gt;Qwen3-VL is now available with a new tokenizer.&lt;/p&gt;</description>
+<pubDate>Sun, 06 Dec 2026 08:00:00 GMT</pubDate></item>
+<item><title>Old post</title><link>https://example.test/old</link></item>
+</channel></rss>"""
 
-    def test_generates_mcp_prompt_with_rag_context(self) -> None:
-        with TemporaryDirectory() as directory:
-            selection = PromptComposer(Path(directory) / "history.json").choose(
-                1, 2, 3, 0
-            )
-            prompt = selection.user_prompt("[资料1 | 来源: test.md]\nMCP 资料")
-            self.assertIn("MCP 面试型技术文章", prompt)
-            self.assertIn("检索到的参考片段", prompt)
-            self.assertTrue(selection.retrieval_query)
-            self.assertIn("面试官", prompt)
-            self.assertIn("MCP 面试高频考点", BASE_SYSTEM_PROMPT)
-            self.assertNotIn("模拟面试", BASE_SYSTEM_PROMPT)
+ATOM_FEED = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><title>repo</title>
+<entry><title>acme/agent-toolkit</title>
+<link rel="alternate" href="https://github.com/acme/agent-toolkit"/>
+<summary>A toolkit for building agents</summary>
+<updated>2026-12-05T10:00:00Z</updated></entry>
+</feed>"""
+
+
+class FeedTests(unittest.TestCase):
+    def test_parses_rss_items_with_dates(self) -> None:
+        items = parse_feed(RSS_FEED, FeedSource("Blog", "https://example.test/feed", "blog"))
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0].title, "Introducing Qwen3-VL")
+        self.assertIn("Qwen3-VL is now available", items[0].summary)
+        self.assertIsNotNone(items[0].published_at)
+
+    def test_parses_atom_entries(self) -> None:
+        items = parse_feed(
+            ATOM_FEED, FeedSource("GH", "https://example.test/atom", "repo")
+        )
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].url, "https://github.com/acme/agent-toolkit")
+        self.assertEqual(items[0].kind, "repo")
+
+    def test_malformed_feed_returns_empty_list(self) -> None:
+        self.assertEqual(parse_feed("<not-xml", FeedSource("x", "y")), [])
+
+    def test_dedupe_by_url_keeps_first(self) -> None:
+        duplicated = [
+            FeedItem("A", "one", "https://example.test/a"),
+            FeedItem("B", "two", "https://example.test/a/"),
+        ]
+        self.assertEqual(len(dedupe_by_url(duplicated)), 1)
+
+    def test_rank_skips_used_and_stale_items(self) -> None:
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        fresh = FeedItem(
+            "GH",
+            "acme/agent-toolkit",
+            "https://github.com/acme/agent-toolkit",
+            "agent toolkit release",
+            now - timedelta(days=1),
+            "repo",
+        )
+        used = FeedItem(
+            "Blog", "Introducing Qwen3", "https://example.test/used", "", now, "blog"
+        )
+        stale = FeedItem(
+            "Blog", "Very old post", "https://example.test/old", "", now - timedelta(days=90), "blog"
+        )
+        ranked = rank_candidates(
+            [fresh, used, stale], used_ids={used.item_id}, now=now, lookback_days=10
+        )
+        self.assertEqual([item.url for item in ranked], [fresh.url])
+
+    def test_article_prompt_includes_material_and_link(self) -> None:
+        item = FeedItem(
+            "Hugging Face Blog",
+            "Qwen3-VL",
+            SAMPLE_URL,
+            "多模态模型",
+            datetime(2026, 12, 6, tzinfo=timezone.utc),
+            "blog",
+        )
+        prompt = article_prompt(item, "官方 README 正文")
+        self.assertIn("Qwen3-VL", prompt)
+        self.assertIn(SAMPLE_URL, prompt)
+        self.assertIn("官方 README 正文", prompt)
+        self.assertIn("上手", BASE_SYSTEM_PROMPT)
 
 
 class LocalKnowledgeBaseTests(unittest.TestCase):
@@ -478,11 +582,36 @@ class KnowledgeImporterTests(unittest.TestCase):
 
 
 class SchedulerTests(unittest.TestCase):
-    def test_first_run_is_due_and_then_waits_twelve_hours(self) -> None:
-        now = datetime(2026, 7, 30, 9, 0, tzinfo=timezone.utc)
-        self.assertTrue(_is_due(now, None, 12))
-        self.assertFalse(_is_due(now + timedelta(hours=11, minutes=59), now, 12))
-        self.assertTrue(_is_due(now + timedelta(hours=12), now, 12))
+    def test_waits_until_daily_slot(self) -> None:
+        now = datetime(2026, 12, 7, 7, 59, tzinfo=timezone.utc)
+        self.assertFalse(_is_due(now, None, "08:00"))
+        self.assertTrue(_is_due(datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc), None, "08:00"))
+
+    def test_only_publishes_once_per_day(self) -> None:
+        published = datetime(2026, 12, 7, 8, 5, tzinfo=timezone.utc)
+        self.assertFalse(
+            _is_due(datetime(2026, 12, 7, 20, 0, tzinfo=timezone.utc), published, "08:00")
+        )
+        self.assertTrue(
+            _is_due(datetime(2026, 12, 8, 8, 1, tzinfo=timezone.utc), published, "08:00")
+        )
+
+    def test_previous_day_success_does_not_block_today(self) -> None:
+        yesterday = datetime(2026, 12, 6, 8, 30, tzinfo=timezone.utc)
+        self.assertTrue(
+            _is_due(datetime(2026, 12, 7, 9, 0, tzinfo=timezone.utc), yesterday, "08:00")
+        )
+
+    def test_next_slot_rolls_over(self) -> None:
+        now = datetime(2026, 12, 7, 9, 0, tzinfo=timezone.utc)
+        self.assertEqual(next_slot(now, "08:00").day, 8)
+        self.assertEqual(parse_daily_time("8:05"), (8, 5))
+
+    def test_rejects_invalid_daily_time(self) -> None:
+        with self.assertRaises(ValueError):
+            parse_daily_time("25:00")
+        with self.assertRaises(ValueError):
+            parse_daily_time("8点")
 
     def test_persists_last_success(self) -> None:
         with TemporaryDirectory() as directory:

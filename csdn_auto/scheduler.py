@@ -32,45 +32,81 @@ def _mark_success(value: datetime, path: Path = STATE_PATH) -> None:
     )
 
 
-def _is_due(now: datetime, last_success: datetime | None, interval_hours: float) -> bool:
-    if interval_hours <= 0:
-        raise ValueError("SCHEDULE_INTERVAL_HOURS 必须大于 0")
+def parse_daily_time(value: str) -> tuple[int, int]:
+    """解析 HH:MM，兼容 8:00 / 08:00 两种写法。"""
+    raw = (value or "").strip()
+    parts = raw.split(":")
+    if len(parts) != 2:
+        raise ValueError(f"SCHEDULE_DAILY_TIME 必须是 HH:MM 格式，当前为：{raw!r}")
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise ValueError(f"SCHEDULE_DAILY_TIME 必须是 HH:MM 格式，当前为：{raw!r}") from exc
+    if not 0 <= hour <= 23 or not 0 <= minute <= 59:
+        raise ValueError(f"SCHEDULE_DAILY_TIME 超出范围：{raw!r}")
+    return hour, minute
+
+
+def next_slot(now: datetime, daily_time: str) -> datetime:
+    hour, minute = parse_daily_time(daily_time)
+    slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if slot <= now:
+        slot += timedelta(days=1)
+    return slot
+
+
+def _is_due(
+    now: datetime,
+    last_success: datetime | None,
+    daily_time: str = "08:00",
+) -> bool:
+    """每天固定时间点发一篇：到点且今天还没发过才算到期。"""
+    slot = now.replace(
+        hour=parse_daily_time(daily_time)[0],
+        minute=parse_daily_time(daily_time)[1],
+        second=0,
+        microsecond=0,
+    )
+    if now < slot:
+        return False
     if last_success is None:
         return True
-    return now >= last_success + timedelta(hours=interval_hours)
+    if last_success.tzinfo is None and now.tzinfo is not None:
+        last_success = last_success.replace(tzinfo=now.tzinfo)
+    return last_success < slot
 
 
 def run_scheduler(settings: Settings) -> None:
     timezone = ZoneInfo(settings.schedule_timezone)
-    interval_hours = settings.schedule_interval_hours
-    if interval_hours <= 0:
-        raise ValueError("SCHEDULE_INTERVAL_HOURS 必须大于 0")
+    daily_time = settings.schedule_daily_time
+    parse_daily_time(daily_time)
     service = PublishingService(settings)
     logger.info(
-        "定时器已启动：每次成功发布后间隔 %s 小时 (%s)",
-        interval_hours,
+        "定时器已启动：每天 %s（%s）发布一篇，当前时间 %s",
+        daily_time,
         timezone,
+        datetime.now(timezone).isoformat(timespec="seconds"),
     )
 
     while True:
         now = datetime.now(timezone)
         last_success = _last_success()
-        if _is_due(now, last_success, interval_hours):
+        if _is_due(now, last_success, daily_time):
             try:
                 article, result = service.run_once()
-                save_preview(article)
                 if result is None:
                     raise RuntimeError("发布结果为空")
                 write_result(result)
                 published_at = datetime.now(timezone)
                 _mark_success(published_at)
+                try:
+                    save_preview(article)
+                except OSError as exc:
+                    logger.warning("发布成功但本地预览保存失败：%s", exc)
                 logger.info("发布成功：%s %s", result.title, result.url)
-                logger.info(
-                    "下次发布时间不早于：%s",
-                    (published_at + timedelta(hours=interval_hours)).isoformat(),
-                )
+                logger.info("下次发布时间：%s", next_slot(published_at, daily_time))
             except Exception:
-                logger.exception("本次定时发布失败，5 分钟后将重试")
+                logger.exception("本次定时发布失败，5 分钟后重试")
                 time.sleep(300)
                 continue
-        time.sleep(20)
+        time.sleep(30)

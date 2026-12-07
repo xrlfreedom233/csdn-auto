@@ -1,9 +1,19 @@
-# CSDN AI 自动发文
+# CSDN 自动发文（AI 新工具上手）
 
-程序每隔 12 小时调用一个 OpenAI 兼容接口生成 MCP（Model Context Protocol）方向的中文 Markdown 面试型技术文章。
-每次从代码枚举中随机抽取 MCP 实践场景和技术组合，并先从本地知识库检索相关片段，然后调用
-CSDN `saveArticle` 接口发布。每篇 Markdown 原文会保存在 `output/`，
-最近一次发布结果保存在 `.state/last_publish.json`。
+每天固定时间从公开源抓取 AI 领域的新模型、新工具、新开源项目，自动写成一篇面向大学生的「上手实操」文章，发布到 CSDN。
+
+选题不靠随机枚举，而是当天真实的行业动态：GitHub Trending、Hugging Face / OpenAI / Google / DeepMind 官方博客、arXiv cs.AI。抓到素材后会尽量取回原文正文（GitHub 仓库直接读 README），作为写作的事实依据，减少模型编造。
+
+## 流程
+
+1. **抓取**：并发请求 6 个 RSS/Atom 源，解析成统一条目，按 URL 去重。
+2. **选题**：过滤掉商业案例、政策公告、非 AI 仓库、太老的条目和写过的条目，按「能否上手 + 是否新鲜」打分取第一名。
+3. **取正文**：GitHub 仓库取 `README.md`，其他页面做正文提取，截断到 6000 字。
+4. **生成**：调用 OpenAI 兼容接口写 2000~4000 字上手文，结构固定（这是什么 → 值不值得学 → 环境准备 → 上手步骤 → 关键概念 → 踩坑清单 → 对学生怎么用 → 参考来源）。
+5. **质检**：10 条确定性规则（见下），不通过自动修订一次，仍不过就放弃本轮，不会发出去。
+6. **发布**：Markdown 转 HTML，带 HMAC-SHA256 动态签名调用 CSDN `saveArticle`。
+
+产物：Markdown 存 `output/`，发布结果存 `.state/last_publish.json`，已写过的选题存 `.state/feed_history.json`，调度状态存 `.state/scheduler.json`。
 
 ## 安装与配置
 
@@ -14,40 +24,42 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-编辑 `.env`：
+必填项：
 
-- `AI_BASE_URL`、`AI_API_KEY`、`AI_MODEL`：你的 OpenAI 兼容 AI 服务。
-- `AI_CONNECT_TIMEOUT`、`AI_TIMEOUT`：连接超时和内容生成等待时间（秒）。
-- `CSDN_COOKIE`：浏览器开发者工具中发布请求的完整 Cookie。
-- `CSDN_X_CA_SECRET`：用于动态签名的密钥；推荐使用。
-- `CSDN_X_CA_NONCE`、`CSDN_X_CA_SIGNATURE`：仅供临时联调的抓包值。
-- `CSDN_TAGS`：动态技术标签不可用时使用的兜底标签。
-- `PROMPT_TECH_MIN`、`PROMPT_TECH_MAX`：每篇文章随机抽取的技术数量范围。
-- `PROMPT_RECENT_WINDOW`：近期不重复使用的组合数量。
-- `RAG_ENABLED`：是否开启 RAG，默认开启。
-- `RAG_BACKEND`：默认 `chroma` 向量检索；可改为 `lexical` 使用无 embedding 的关键词检索。
-- `RAG_KNOWLEDGE_DIR`：知识文档目录，默认 `knowledge`。
-- `RAG_VECTOR_PATH`：Chroma 向量数据库的持久化目录，默认 `.state/chroma`。
-- `RAG_TOP_K`：每次最多注入的检索片段数，默认 `4`。
-- `RAG_MIN_SCORE`：向量结果的最低相似度，默认 `0.2`。
-- `RAG_CHUNK_SIZE`、`RAG_CHUNK_OVERLAP`：文档切块字符数和重叠字符数。
-- `EMBEDDING_BASE_URL`、`EMBEDDING_API_KEY`、`EMBEDDING_MODEL`：独立的向量模型服务。当配置了独立 URL 时必须同时配置对应 Key，不会复用聊天服务 Key。
-- `EMBEDDING_DIMENSIONS`：输出向量维度，当前 Qwen3-Embedding-4B 使用 `1024`。
-- `EMBEDDING_FAILOVER_ENABLED`：是否向模力方舟发送 `X-Failover-Enabled: true`。
-- `EMBEDDING_QUERY_INSTRUCTION`：查询向量的检索任务指令；文档向量默认不带指令。
-- `SCHEDULE_INTERVAL_HOURS`：每次成功发布后的间隔小时数，默认 `12`，每天最多发布 2 篇。
+- `AI_BASE_URL`、`AI_API_KEY`、`AI_MODEL`：OpenAI 兼容的对话服务。
+- `CSDN_COOKIE`：浏览器里发布请求的完整 Cookie。
+- `CSDN_X_CA_SECRET`：CSDN 签名密钥，推荐配置；没有时可用抓包的 `CSDN_X_CA_NONCE` + `CSDN_X_CA_SIGNATURE` 临时联调。
 
-`.env` 已被 `.gitignore` 忽略，不要把 Cookie、Token 或 API Key 提交到仓库。
+常用可选项：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `SCHEDULE_DAILY_TIME` | `08:00` | 每天发布的时间点（HH:MM），只在 `schedule` 模式生效 |
+| `SCHEDULE_TIMEZONE` | `Asia/Shanghai` | 调度时区 |
+| `FEED_LOOKBACK_DAYS` | `10` | 只考虑最近多少天的素材，太老的直接丢弃 |
+| `FEED_TIMEOUT` | `20` | 单个抓取源的超时秒数 |
+| `FEED_SOURCES` | 空（用内置 6 个源） | 自定义源，格式 `名称\|URL\|类型`，多条用 `;` 分隔，类型可填 `blog`/`repo`/`paper` |
+| `ARTICLE_MIN_CHARS` / `ARTICLE_MAX_CHARS` | `2000` / `6500` | 正文字符数上下限，低于下限判为内容太薄 |
+| `ARTICLE_CONTEXT_CHARS` | `6000` | 注入提示词的原文正文长度上限 |
+| `AI_TIMEOUT` | `180` | 单次生成最长等待秒数 |
+| `AI_DISABLE_THINKING` | `false` | 对支持思考模式的模型关闭思考，降低耗时 |
+| `RAG_ENABLED` | `false` | 是否额外用本地 `knowledge/` 做补充检索；默认关闭 |
 
 ## 运行
 
-先只生成 Markdown，确认 AI 配置和内容：
+先看今天能写什么，不调用 AI：
+
+```bash
+python -m csdn_auto feeds --limit 10
+```
+
+只生成 Markdown、不发布：
 
 ```bash
 python -m csdn_auto publish --dry-run
 ```
 
-确认后立即发布：
+立即生成并发布（会同时更新调度状态，当天定时任务不会重复发）：
 
 ```bash
 python -m csdn_auto publish
@@ -59,79 +71,57 @@ python -m csdn_auto publish
 python -m csdn_auto schedule
 ```
 
-生产环境可使用 systemd、Docker 或进程守护工具保证上述命令持续运行。
+`schedule` 启动时如果当天已过发布时间点且还没发过，会立刻补发一篇，之后每天只在 `SCHEDULE_DAILY_TIME` 发一次。失败时记录日志并等 5 分钟重试，不会跳过当天。
 
-## MCP 动态选题
+## 发布前质检规则
 
-实践场景和 MCP 技术素材直接定义在 `csdn_auto/prompts.py` 的
-`DEFAULT_SCENES` 与 `DEFAULT_TECHNOLOGIES` 中，需要扩充时直接编辑这两个元组。
-每次生成会随机抽取场景和技术组合。
-发布时会将本篇抽中的技术组合自动设置为 CSDN 标签，不再固定使用 `java`。
-文章默认使用“面试官追问—候选人回答—面试官点评”结构，标题可使用
-“大厂 MCP 面试实录”风格，但正文会明确说明是模拟面试或面试题复盘，
-不伪造具体公司、真实面试官和录用结果。
+`article_quality_issues()` 会拦这些情况，命中任意一条就触发一次自动修订：
 
-AI 成功生成文章后，所用组合会写入 `.state/prompt_history.json`，后续随机抽取
-会避开最近 `PROMPT_RECENT_WINDOW` 个组合。该 JSON 仅保存防重复历史，不保存
-场景和技术素材。
+- 标题不在 10~45 字，或缺少「上手/实测/试跑/跑通/踩坑/怎么用」钩子，或用了「震惊/必看/秒杀/吊打/封神」等标题党词。
+- 正文没有带语言标注的代码块。
+- 缺少「环境准备」「踩坑」「学生用途」「参考来源」小节。
+- 文末没有给出本次素材的原始链接。
+- 可见字符数低于 `ARTICLE_MIN_CHARS` 或高于 `ARTICLE_MAX_CHARS`。
+- 出现无出处的百分比、倍数、性能数字。
+- 出现 `knowledge/`、`imported/`、`.state/`、哈希文件名等内部路径。
+- 声称了并未真实执行的结果，例如「我运行了」「实测耗时」「测试通过」。
 
-## 持久化向量 RAG 知识库
+最后一条是有意加的：AI 没有真的运行过这个工具，文章里只能写「预期输出（以官方文档为例）」，不能假装跑过。这条规则配合「原文正文注入」一起用，是这套流程可信度的主要来源。
 
-`knowledge/` 保存原始文档，`.state/chroma/` 保存持久化向量索引。项目已放入一份 MCP 基础资料，
-可继续添加 `.md`、`.markdown`、`.mdx` 或 `.txt` 文件。每次生成前程序都会比对文档指纹：
-仅对新增或变更的切块请求 embedding，并自动删除已不存在的旧向量。随后通过余弦距离召回 Top-K 片段。
-命中片段的文件名会记录在日志中，
-模型被要求在正文中以 `[资料1]` 引用它们。
+## 知识库（可选）
 
-知识目录不存在、文件为空或没有匹配片段时，会自动降级为不带检索上下文的生成。
-当前默认使用模力方舟 `Qwen3-Embedding-4B` 的 OpenAI 兼容 `/embeddings` 接口，
-输出 1024 维向量。服务器 `.env` 必须填入重新生成且未泄露的 `EMBEDDING_API_KEY`。
-若当前向量服务不提供 `/embeddings`，需单独配置另一个 OpenAI 兼容的 embedding 服务，
-或临时设置 `RAG_BACKEND=lexical` 使用原有关键词检索。
-
-## 知识文档导入与清洗
-
-统一导入网页、PDF、Word、HTML、Markdown 或 TXT：
+`knowledge/` 可以放自己的补充资料，导入网页或文档：
 
 ```bash
-python -m csdn_auto import-knowledge \
-  "https://modelcontextprotocol.io/docs/learn/architecture" \
-  ./资料/mcp-spec.pdf \
-  ./资料/内部实践.docx
+python -m csdn_auto import-knowledge https://example.com/doc ./资料/内部实践.docx
 ```
 
-也可导入整个目录，程序会递归处理支持的文件：
+导入结果默认写到 `knowledge/imported/`。默认 `RAG_ENABLED=false`，因为本地资料和当天抓到的前沿素材通常不是同一个话题，强行注入反而增加编造风险；确认资料库确实覆盖目标领域后再打开。
 
-```bash
-python -m csdn_auto import-knowledge ./待导入资料
+## 部署
+
+生产环境用 systemd 守护即可：
+
+```ini
+[Unit]
+Description=CSDN auto publisher
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/csdn_auto
+ExecStart=/opt/csdn_auto/.venv/bin/python -m csdn_auto schedule
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
 ```
 
-清洗结果默认写入 `knowledge/imported/`，文件名带内容指纹，文档头部保留
-原始 URL 或文件路径以便追溯。该命令不需要 AI 和 CSDN 配置。下次发文时
-Chroma 会自动发现新 Markdown 并增量向量化。
+注意两点：
 
-清洗规则：
-
-- 网页：优先提取 `article` 或 `main`，移除脚本、样式、导航、页脚、广告、评论和推荐区，转换为 Markdown。
-- PDF：提取每页文字，删除重复页眉/页脚，尝试修复中英文断行。
-- Word `.docx`：保留标题层级、段落、列表和表格。旧版 `.doc` 需先转换为 `.docx`。
-- Markdown/TXT：清理控制字符、行尾空格和过多空行。
-- 默认拒绝超过 25 MB 的单文档，可使用 `--max-mb` 调整。
-- 纯图片扫描版 PDF 无法直接提取文字，命令会明确提示先做 OCR。
-
-指定其他输出目录或网络超时：
-
-```bash
-python -m csdn_auto import-knowledge URL_OR_FILE \
-  --output-dir knowledge/imported \
-  --timeout 60 \
-  --max-mb 50
-```
+- `WorkingDirectory` 必须是项目根目录，因为程序按相对路径读写 `output/`、`.state/`、`knowledge/`。
+- CSDN Cookie 会过期。过期后日志里每 5 分钟出现一次 `CSDN 发布失败：...`，需要重新登录抓 Cookie 并重启服务。
 
 ## 关于 CSDN 签名
 
-抓包里的 `x-ca-nonce` 与 `x-ca-signature` 是一组签名值，可能过期或触发防重放，
-不能保证长期定时使用。程序支持配置 `CSDN_X_CA_SECRET` 后按 API Gateway 的
-HMAC-SHA256 规范动态生成；如果当前 CSDN 前端更换了签名规则，应以浏览器最新
-请求为准更新 `make_signature()`。HTTP 200 也不代表业务成功，程序还会检查响应
-JSON 中的 `code` 是否为 200。
+抓包里的 `x-ca-nonce` 与 `x-ca-signature` 是一组签名值，可能过期或触发防重放。程序支持配置 `CSDN_X_CA_SECRET` 后按 API Gateway 的 HMAC-SHA256 规范动态生成；如果 CSDN 前端换了签名规则，应以浏览器最新请求为准更新 `make_signature()`。HTTP 200 也不代表业务成功，程序还会检查响应 JSON 的 `code` 是否为 200。
